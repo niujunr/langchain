@@ -13,6 +13,7 @@ from langchain_core.language_models._compat_bridge import (
     achunks_to_events,
     amessage_to_events,
     chunks_to_events,
+    finalize_tool_call_chunk,
     message_to_events,
 )
 from langchain_core.language_models.chat_model_stream import (
@@ -107,6 +108,204 @@ def test_finalize_block_server_tool_call_chunk_invalid_json() -> None:
     invalid = cast("InvalidToolCall", result)
     assert invalid["type"] == "invalid_tool_call"
     assert invalid.get("error") is not None
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "expected_type_name"),
+    [
+        ("null", "NoneType"),
+        ("[1, 2]", "list"),
+        ("[]", "list"),
+        ("123", "int"),
+        ("3.14", "float"),
+        ("true", "bool"),
+        ("false", "bool"),
+        ('"hello"', "str"),
+        ('""', "str"),
+    ],
+)
+@pytest.mark.parametrize("finalized_type", ["tool_call", "server_tool_call"])
+def test_finalize_tool_call_chunk_rejects_non_dict_json(
+    raw_args: str,
+    expected_type_name: str,
+    finalized_type: str,
+) -> None:
+    """Valid JSON values that are not JSON objects finalize to `invalid_tool_call`."""
+    result = finalize_tool_call_chunk(
+        raw_args=raw_args,
+        id_="call_1",
+        name="my_tool",
+        extras={},
+        finalized_type=finalized_type,
+    )
+    invalid = cast("InvalidToolCall", result)
+    assert invalid["type"] == "invalid_tool_call"
+    assert invalid["id"] == "call_1"
+    assert invalid["name"] == "my_tool"
+    assert invalid["args"] == raw_args
+    assert (
+        invalid.get("error")
+        == f"Tool call arguments must be a JSON object, got {expected_type_name}"
+    )
+
+    msg = AIMessage(
+        content="",
+        invalid_tool_calls=[cast("dict[str, Any]", invalid)],
+    )
+    assert msg.tool_calls == []
+    assert len(msg.invalid_tool_calls) == 1
+    assert msg.invalid_tool_calls[0]["args"] == raw_args
+
+
+def test_finalize_tool_call_chunk_non_dict_preserves_extras() -> None:
+    """Provider extras are preserved when non-dict JSON becomes `invalid_tool_call`."""
+    result = finalize_tool_call_chunk(
+        raw_args="null",
+        id_="call_1",
+        name="my_tool",
+        extras={"extras": {"provider_tag": "x"}},
+        finalized_type="tool_call",
+    )
+    invalid = cast("InvalidToolCall", result)
+    assert invalid["type"] == "invalid_tool_call"
+    assert cast("dict[str, Any]", invalid).get("extras") == {"provider_tag": "x"}
+
+
+@pytest.mark.parametrize(
+    ("raw_args", "expected_args"),
+    [
+        (None, {}),
+        ("", {}),
+        ("{}", {}),
+        ('{"query": "test", "limit": 5}', {"query": "test", "limit": 5}),
+    ],
+)
+def test_finalize_tool_call_chunk_accepts_empty_and_dict_json(
+    raw_args: str | None,
+    expected_args: dict[str, Any],
+) -> None:
+    """Empty/None and JSON objects finalize to `tool_call` / `server_tool_call`."""
+    tc_result = finalize_tool_call_chunk(
+        raw_args=raw_args,
+        id_="call_1",
+        name="my_tool",
+        extras={},
+        finalized_type="tool_call",
+    )
+    tc = cast("ToolCall", tc_result)
+    assert tc["type"] == "tool_call"
+    assert tc["id"] == "call_1"
+    assert tc["name"] == "my_tool"
+    assert tc["args"] == expected_args
+
+    msg = AIMessage(content="", tool_calls=[cast("dict[str, Any]", tc)])
+    assert len(msg.tool_calls) == 1
+    assert msg.tool_calls[0]["args"] == expected_args
+
+    stc_result = finalize_tool_call_chunk(
+        raw_args=raw_args,
+        id_="srv_1",
+        name="web_search",
+        extras={},
+        finalized_type="server_tool_call",
+    )
+    stc = cast("ServerToolCall", stc_result)
+    assert stc["type"] == "server_tool_call"
+    assert stc["args"] == expected_args
+
+
+@pytest.mark.parametrize("raw_args", ["{oops", "not json", "   "])
+def test_finalize_tool_call_chunk_malformed_json(raw_args: str) -> None:
+    """Malformed JSON strings finalize to `invalid_tool_call` with parse error."""
+    result = finalize_tool_call_chunk(
+        raw_args=raw_args,
+        id_="call_1",
+        name="my_tool",
+        extras={},
+        finalized_type="tool_call",
+    )
+    invalid = cast("InvalidToolCall", result)
+    assert invalid["type"] == "invalid_tool_call"
+    assert invalid["args"] == raw_args
+    assert invalid.get("error") == "Failed to parse tool call arguments as JSON"
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    ["null", "[1, 2]", "123", "true", '"hello"'],
+)
+def test_chunks_to_events_non_dict_tool_args_assemble_clean_ai_message(
+    raw_args: str,
+) -> None:
+    """Streaming non-dict JSON tool args routes to `invalid_tool_calls` cleanly."""
+    chunks = [
+        ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="",
+                id="msg-non-dict",
+                tool_call_chunks=[
+                    {
+                        "type": "tool_call_chunk",
+                        "index": 0,
+                        "id": "call_1",
+                        "name": "my_tool",
+                        "args": raw_args,
+                    }
+                ],
+            )
+        ),
+    ]
+    events = list(chunks_to_events(iter(chunks), message_id="msg-non-dict"))
+    assert_valid_event_stream(events)
+
+    finishes: list[Any] = [e for e in events if e["event"] == "content-block-finish"]
+    assert len(finishes) == 1
+    assert finishes[0]["content"]["type"] == "invalid_tool_call"
+    assert finishes[0]["content"]["args"] == raw_args
+
+    stream = ChatModelStream(message_id="msg-non-dict")
+    for event in events:
+        stream.dispatch(event)
+    msg = stream.output
+    assert msg.tool_calls == []
+    assert len(msg.invalid_tool_calls) == 1
+    assert msg.invalid_tool_calls[0]["id"] == "call_1"
+    assert msg.invalid_tool_calls[0]["name"] == "my_tool"
+    assert msg.invalid_tool_calls[0]["args"] == raw_args
+    assert msg.invalid_tool_calls[0]["error"] is not None
+
+
+def test_chat_model_stream_sweep_non_dict_tool_chunk_produces_invalid_tool_call() -> (
+    None
+):
+    """Unfinished chunk with non-dict JSON args sweeps to `invalid_tool_calls`."""
+    stream = ChatModelStream(message_id="msg-sweep")
+    stream.dispatch({"event": "message-start", "role": "ai"})
+    stream.dispatch(
+        {
+            "event": "content-block-delta",
+            "index": 0,
+            "content_block": {
+                "type": "tool_call_chunk",
+                "id": "call_1",
+                "name": "my_tool",
+                "args": "null",
+                "index": 0,
+            },
+        }
+    )
+    stream.dispatch({"event": "message-finish"})
+
+    msg = stream.output
+    assert msg.tool_calls == []
+    assert len(msg.invalid_tool_calls) == 1
+    assert msg.invalid_tool_calls[0]["id"] == "call_1"
+    assert msg.invalid_tool_calls[0]["name"] == "my_tool"
+    assert msg.invalid_tool_calls[0]["args"] == "null"
+    assert (
+        msg.invalid_tool_calls[0]["error"]
+        == "Tool call arguments must be a JSON object, got NoneType"
+    )
 
 
 def test_isolate_usage_present() -> None:

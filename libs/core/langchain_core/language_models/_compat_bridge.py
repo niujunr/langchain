@@ -373,9 +373,9 @@ def finalize_tool_call_chunk(
     `ChatModelStream` end-of-stream sweep. Parses `raw_args` as JSON:
     on success builds the requested finalized type (`tool_call` or
     `server_tool_call`) with provider-specific fields (`extras`)
-    preserved; on failure falls back to `invalid_tool_call` carrying
-    the raw string so downstream consumers can still introspect the
-    malformed payload.
+    preserved; on failure (malformed JSON or non-object JSON) falls back
+    to `invalid_tool_call` carrying the raw string so downstream
+    consumers can still introspect the malformed payload.
 
     Args:
         raw_args: Accumulated partial-JSON string; `None` or empty
@@ -390,11 +390,12 @@ def finalize_tool_call_chunk(
 
     Returns:
         A `ToolCall`, `ServerToolCall`, or `InvalidToolCall` — the
-        latter when `raw_args` is non-empty but not valid JSON.
+        latter when `raw_args` is non-empty and does not parse to a JSON
+        object (`dict`).
     """
     raw = raw_args or "{}"
     try:
-        parsed = json.loads(raw) if raw else {}
+        parsed = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
         invalid = InvalidToolCall(
             type="invalid_tool_call",
@@ -402,6 +403,19 @@ def finalize_tool_call_chunk(
             name=name,
             args=raw,
             error="Failed to parse tool call arguments as JSON",
+        )
+        invalid.update(extras)  # type: ignore[typeddict-item]
+        return invalid
+    if not isinstance(parsed, dict):
+        invalid = InvalidToolCall(
+            type="invalid_tool_call",
+            id=id_,
+            name=name,
+            args=raw,
+            error=(
+                "Tool call arguments must be a JSON object, "
+                f"got {type(parsed).__name__}"
+            ),
         )
         invalid.update(extras)  # type: ignore[typeddict-item]
         return invalid
@@ -428,7 +442,7 @@ def _finalize_block(block: CompatBlock) -> FinalizedContentBlock:
     """Promote chunk variants to their finalized form.
 
     `tool_call_chunk` becomes `tool_call` — or `invalid_tool_call`
-    if the accumulated `args` don't parse as JSON.
+    if the accumulated `args` don't parse to a JSON object (`dict`).
     `server_tool_call_chunk` becomes `server_tool_call` under the same
     rule.  Everything else passes through: text/reasoning blocks carry
     their accumulated snapshot, and self-contained types are already in
